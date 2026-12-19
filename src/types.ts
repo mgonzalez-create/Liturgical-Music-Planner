@@ -83,6 +83,7 @@ export interface AppSettings {
   defaultFontFamily: 'goudy' | 'crimson';
   blankMissalPlaceholder: string; // "___"
   printOrientation: PrintOrientation; // 'landscape' (11×8.5") | 'portrait' (8.5×11")
+  warnBeforeClose: boolean; // prompt browser beforeunload when there are unsaved changes
 }
 
 export type ActiveTab = 'editor' | 'preview' | 'imposition' | 'repertoire' | 'calendar' | 'library';

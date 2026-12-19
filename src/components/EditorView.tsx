@@ -6,6 +6,7 @@ import {
   BookOpen,
   CalendarSync,
   Check,
+  Download,
   Eraser,
   Eye,
   FolderOpen,
@@ -16,6 +17,7 @@ import {
   Printer,
   Redo2,
   RotateCcw,
+  Save,
   Search,
   Sparkles,
   Undo2,
@@ -52,6 +54,10 @@ interface EditorViewProps {
   canUndo: boolean;
   canRedo: boolean;
   savedCount: number;
+  isDirty: boolean;
+  lastSavedAt: string;
+  onSaveProgress: () => void;
+  onDownloadProgressFile: () => void;
   onChangeProgram: (updater: (prev: LiturgicalProgram) => LiturgicalProgram) => void;
   onGenerateMonth: (month0: number, year: number) => void;
   onRecalculateYear: (month0: number, year: number) => void;
@@ -75,6 +81,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
   canUndo,
   canRedo,
   savedCount,
+  isDirty,
+  lastSavedAt,
+  onSaveProgress,
+  onDownloadProgressFile,
   onChangeProgram,
   onGenerateMonth,
   onRecalculateYear,
@@ -1297,17 +1307,69 @@ export const EditorView: React.FC<EditorViewProps> = ({
           )}
         </div>
 
-        {/* Clean footer action for delete unused quick tip */}
-        <div className="px-1 text-[11px] text-[#7A7267] flex items-center justify-between">
-          <span>Guardado automático local</span>
-          {program.days.length > 0 && (
+        {/* Save Progress & Tab Close Warning Card */}
+        <div className="bg-white border border-[#E2DDD3] rounded-lg p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <h2 className="font-semibold text-[#1E1C1A]">Progreso del documento</h2>
+            <span
+              className={`text-[11px] font-medium tabular-nums ${
+                isDirty ? 'text-[#9A5B13]' : 'text-[#2D5A3D]'
+              }`}
+            >
+              {isDirty
+                ? 'Sin guardar'
+                : `Guardado ${new Date(lastSavedAt).toLocaleTimeString('es-ES', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}`}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={() => jumpToDay(program.days[0].day)}
-              className="hover:text-[#1E1C1A] hover:underline cursor-pointer"
+              onClick={onSaveProgress}
+              className={`h-8 px-2 text-xs font-medium rounded-md flex items-center justify-center gap-1.5 cursor-pointer transition-colors border ${
+                isDirty
+                  ? 'bg-[#7A1F2B] border-[#7A1F2B] text-white hover:bg-[#641822]'
+                  : 'bg-[#FAF9F6] border-[#DED8CC] text-[#1E1C1A] hover:bg-[#EFECE5]'
+              }`}
+              title="Guardar cambios en este navegador (Ctrl+S)"
             >
-              Ir al día 1
+              <Save className="w-3.5 h-3.5 shrink-0" />
+              Guardar
             </button>
+            <button
+              type="button"
+              onClick={onDownloadProgressFile}
+              className="h-8 px-2 text-xs font-medium rounded-md bg-[#FAF9F6] border border-[#DED8CC] text-[#1E1C1A] hover:bg-[#EFECE5] flex items-center justify-center gap-1.5 cursor-pointer"
+              title="Descargar archivo .json para respaldar o compartir cambios"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              Copia .json
+            </button>
+          </div>
+
+          <label className="flex items-center gap-2 text-[11px] text-[#5A534B] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.warnBeforeClose}
+              onChange={(e) => onUpdateSettings({ warnBeforeClose: e.target.checked })}
+              className="accent-[#7A1F2B]"
+            />
+            <span>Avisar antes de cerrar pestaña sin guardar</span>
+          </label>
+
+          {program.days.length > 0 && (
+            <div className="pt-1 border-t border-[#F1EDE4] flex justify-end">
+              <button
+                type="button"
+                onClick={() => jumpToDay(program.days[0].day)}
+                className="text-[11px] text-[#7A7267] hover:text-[#1E1C1A] hover:underline cursor-pointer"
+              >
+                Ir al día 1
+              </button>
+            </div>
           )}
         </div>
       </aside>
