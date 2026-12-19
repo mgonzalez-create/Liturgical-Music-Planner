@@ -1,0 +1,205 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-booklet: "Goudy Old Style", "Crimson Pro", Georgia, "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html, body {
+    font-family: var(--font-sans);
+    background-color: #F6F4EF;
+    color: #1E1C1A;
+  }
+
+  button, a, select, input, textarea {
+    outline-color: #7A1F2B;
+  }
+}
+
+.font-booklet {
+  font-family: var(--font-booklet);
+}
+
+.small-caps {
+  font-variant-caps: small-caps;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #D6D0C4;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #B8B0A0;
+}
+
+/* Booklet exact styling matching November_2026-prop.pdf */
+.booklet-page {
+  font-family: var(--font-booklet);
+  color: #000000;
+  background: #FFFFFF;
+  font-kerning: normal;
+  text-rendering: optimizeLegibility;
+}
+
+.booklet-day-header {
+  background-color: #CCCCCC;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+/* Guaranteed horizontal 2-column imposition row (NEVER stacks vertically) */
+.imposition-spread-row {
+  display: flex !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+  align-items: stretch;
+}
+
+/* Dynamic print layout for BOTH US Letter orientations (11×8.5" horizontal or 8.5×11" vertical) */
+@media print {
+  html, body {
+    background: #FFFFFF !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-sheet {
+    page-break-after: always;
+    break-after: page;
+    position: relative;
+    overflow: hidden;
+    background: #FFFFFF;
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+
+  .print-sheet:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+
+  .print-half {
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    position: absolute;
+    left: 0;
+    box-sizing: border-box;
+  }
+
+  .print-half-top { top: 0; }
+
+  .print-cut-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    border-top: 0.75pt dashed #888888;
+    z-index: 10;
+    pointer-events: none;
+  }
+
+  .print-fold-line {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    border-left: 0.5pt dotted #CCCCCC;
+    pointer-events: none;
+    z-index: 5;
+  }
+
+  /* VERTICAL (Portrait): 8.5 × 11 in → 2 mitades de 8.5 × 5.5 in → págs. 4.25 × 5.5 in */
+  .print-sheet-portrait {
+    width: 8.5in;
+    height: 10.98in;
+  }
+  .print-sheet-portrait .print-half {
+    width: 8.5in;
+    height: 5.49in;
+  }
+  .print-sheet-portrait .print-half-bottom {
+    top: 5.5in;
+  }
+  .print-sheet-portrait .print-cut-line {
+    top: 5.5in;
+  }
+  .print-sheet-portrait .print-fold-line {
+    left: 4.25in;
+  }
+  .print-sheet-portrait .print-booklet-page {
+    width: 4.25in;
+    height: 5.49in;
+    padding: 0.25in 0.25in 0.22in 0.25in;
+  }
+
+  /* HORIZONTAL (Landscape): 11 × 8.5 in → 2 mitades de 11 × 4.25 in → págs. 5.5 × 4.25 in */
+  .print-sheet-landscape {
+    width: 11in;
+    height: 8.48in;
+  }
+  .print-sheet-landscape .print-half {
+    width: 11in;
+    height: 4.24in;
+  }
+  .print-sheet-landscape .print-half-bottom {
+    top: 4.25in;
+  }
+  .print-sheet-landscape .print-cut-line {
+    top: 4.25in;
+  }
+  .print-sheet-landscape .print-fold-line {
+    left: 5.5in;
+  }
+  .print-sheet-landscape .print-booklet-page {
+    width: 5.5in;
+    height: 4.24in;
+    padding: 0.22in 0.25in 0.2in 0.25in;
+  }
+
+  .print-booklet-page {
+    box-sizing: border-box;
+    overflow: hidden;
+    font-family: var(--font-booklet);
+    font-size: 8.2pt;
+    line-height: 1.18;
+    letter-spacing: -0.005em;
+    color: #000000;
+    background: #FFFFFF;
+    flex-shrink: 0;
+  }
+}
+
+.print-only {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
