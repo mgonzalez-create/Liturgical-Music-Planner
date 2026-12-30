@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Check, Download, Save } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Check, Cloud, CloudOff, Download, RefreshCw, Save } from 'lucide-react';
 import {
   ActiveTab,
   AppSettings,
@@ -18,6 +18,13 @@ import {
   recalculateWeekdays,
 } from './utils/programUtils';
 import { triggerDownload } from './utils/textAndHtmlExport';
+import {
+  CloudWorkspaceState,
+  loadCloudState,
+  subscribeCloudState,
+  supabaseConfigError,
+  upsertCloudState,
+} from './lib/supabase';
 import { EditorView } from './components/EditorView';
 import { PreviewView } from './components/PreviewView';
 import { ImpositionView } from './components/ImpositionView';
@@ -114,6 +121,25 @@ export default function App() {
   const [recoveredDraft, setRecoveredDraft] = useState<boolean>(() => Boolean(initialDraft && isDirty));
   const [lastSavedAt, setLastSavedAt] = useState<string>(() => activeProgram.updatedAt);
 
+  // Cloud sync (Supabase) state
+  type CloudSyncStatus = 'loading' | 'saving' | 'synced' | 'error' | 'unconfigured';
+  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>(
+    supabaseConfigError ? 'unconfigured' : 'loading'
+  );
+  const [cloudError, setCloudError] = useState<string | null>(
+    supabaseConfigError === 'missing_project_ref'
+      ? 'La URL configurada es "https://supabase.co". Falta el subdominio del proyecto (ej. https://tu-proyecto.supabase.co) para conectar con la nube.'
+      : null
+  );
+  const [configNoticeDismissed, setConfigNoticeDismissed] = useState(false);
+  const [pendingRemoteEstado, setPendingRemoteEstado] = useState<CloudWorkspaceState | null>(null);
+
+  const clientIdRef = useRef<string>(makeId('client'));
+  const isCloudHydratedRef = useRef<boolean>(false);
+  const lastAppliedUpdatedAtRef = useRef<string>('');
+  const syncTimerRef = useRef<number | null>(null);
+  const hasConnectedOnceRef = useRef<boolean>(false);
+
   // Confirmation dialog when switching programs with unsaved edits
   const [pendingSwitch, setPendingSwitch] = useState<{
     description: string;
@@ -136,7 +162,27 @@ export default function App() {
 
   const program = activeProgram;
 
-  // Persist official saved programs to localStorage
+  // Keep synchronous ref to latest workspace slices for debounced & async cloud callbacks
+  const latestRef = useRef({
+    savedPrograms,
+    repertoire,
+    calendarDb,
+    settings,
+    activeId,
+    activeProgram,
+    isDirty,
+  });
+  latestRef.current = {
+    savedPrograms,
+    repertoire,
+    calendarDb,
+    settings,
+    activeId,
+    activeProgram,
+    isDirty,
+  };
+
+  // Persist official saved programs locally as fast offline cache
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.programs, JSON.stringify(savedPrograms));
@@ -204,37 +250,271 @@ export default function App() {
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
   }, []);
 
-  // Explicitly save active working copy into savedPrograms + localStorage synchronously
+  const pushCloudSnapshot = useCallback(
+    async (
+      override?: Partial<
+        Pick<CloudWorkspaceState, 'savedPrograms' | 'repertoire' | 'calendarDb' | 'settings' | 'updatedAt'>
+      >,
+      silent = false
+    ): Promise<boolean> => {
+      if (supabaseConfigError) {
+        setCloudStatus('unconfigured');
+        return false;
+      }
+
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
+      }
+
+      const nowIso = override?.updatedAt ?? new Date().toISOString();
+      const payload: CloudWorkspaceState = {
+        savedPrograms: override?.savedPrograms ?? latestRef.current.savedPrograms,
+        repertoire: override?.repertoire ?? latestRef.current.repertoire,
+        calendarDb: override?.calendarDb ?? latestRef.current.calendarDb,
+        settings: override?.settings ?? latestRef.current.settings,
+        updatedAt: nowIso,
+        clientId: clientIdRef.current,
+      };
+
+      setCloudStatus('saving');
+      const result = await upsertCloudState(payload);
+      if (!result.ok) {
+        setCloudStatus('error');
+        setCloudError(result.error || 'No se pudo sincronizar con Supabase.');
+        if (!silent) {
+          showToast('Guardado en este navegador. No se pudo subir a la nube.');
+        }
+        return false;
+      }
+
+      lastAppliedUpdatedAtRef.current = nowIso;
+      setCloudStatus('synced');
+      setCloudError(null);
+      setLastSavedAt(nowIso);
+      return true;
+    },
+    [showToast]
+  );
+
+  // Debounced cloud sync for repertoire, calendarDb, and settings edits
+  const scheduleCloudSync = useCallback(
+    (
+      override?: Partial<
+        Pick<CloudWorkspaceState, 'savedPrograms' | 'repertoire' | 'calendarDb' | 'settings'>
+      >
+    ) => {
+      if (supabaseConfigError || !isCloudHydratedRef.current) return;
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+      }
+      syncTimerRef.current = window.setTimeout(() => {
+        syncTimerRef.current = null;
+        void pushCloudSnapshot(override, true);
+      }, 600);
+    },
+    [pushCloudSnapshot]
+  );
+
+  // Cancel any pending debounced timer on unmount
+  useEffect(() => {
+    return () => {
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+      }
+    };
+  }, []);
+
+  const applyRemoteEstado = useCallback(
+    (estado: CloudWorkspaceState, opts: { isInitial: boolean; forceActive?: boolean }) => {
+      lastAppliedUpdatedAtRef.current = estado.updatedAt;
+
+      const nextPrograms =
+        estado.savedPrograms.length > 0
+          ? estado.savedPrograms
+          : latestRef.current.savedPrograms;
+      const nextRepertoire =
+        estado.repertoire.length > 0
+          ? estado.repertoire
+          : latestRef.current.repertoire;
+      const nextCalendar =
+        Object.keys(estado.calendarDb).length > 0
+          ? estado.calendarDb
+          : latestRef.current.calendarDb;
+      const nextSettings: AppSettings = {
+        ...DEFAULT_SETTINGS,
+        ...latestRef.current.settings,
+        ...estado.settings,
+      };
+
+      setSavedPrograms(nextPrograms);
+      setRepertoire(nextRepertoire);
+      setCalendarDb(nextCalendar);
+      setSettings(nextSettings);
+      setLastSavedAt(estado.updatedAt);
+
+      if (opts.forceActive || !latestRef.current.isDirty) {
+        const currentId = latestRef.current.activeId;
+        const targetProgram =
+          nextPrograms.find((p) => p.id === currentId) || nextPrograms[0];
+        if (targetProgram) {
+          setActiveId(targetProgram.id);
+          setActiveProgram(targetProgram);
+          setIsDirty(false);
+          setRecoveredDraft(false);
+          setPast([]);
+          setFuture([]);
+        }
+        setPendingRemoteEstado(null);
+        if (!opts.isInitial) {
+          showToast('Actualizado en tiempo real por otro usuario.');
+        }
+      } else if (!opts.isInitial) {
+        // Keep local unsaved typing intact and let user choose when to load remote version
+        setPendingRemoteEstado(estado);
+      }
+    },
+    [showToast]
+  );
+
+  // 1. Initial load from Supabase (id: 1 in music_planner) & first-time seed if empty
+  // 2. Real-time subscription to postgres_changes (id=eq.1)
+  useEffect(() => {
+    if (supabaseConfigError) {
+      setCloudStatus('unconfigured');
+      return;
+    }
+
+    let cancelled = false;
+
+    const hydrateFromCloud = async (isReconnect = false) => {
+      if (!isReconnect) setCloudStatus('loading');
+      const result = await loadCloudState();
+      if (cancelled) return;
+
+      if (result.error) {
+        setCloudStatus('error');
+        setCloudError(result.error);
+        return;
+      }
+
+      if (result.estado) {
+        isCloudHydratedRef.current = true;
+        if (result.estado.updatedAt !== lastAppliedUpdatedAtRef.current) {
+          applyRemoteEstado(result.estado, { isInitial: !isReconnect });
+        }
+        setCloudStatus('synced');
+        setCloudError(null);
+      } else {
+        // Row id: 1 is empty or missing — seed it for the first time
+        isCloudHydratedRef.current = true;
+        await pushCloudSnapshot(undefined, true);
+      }
+    };
+
+    void hydrateFromCloud(false);
+
+    const unsubscribe = subscribeCloudState(
+      (estado) => {
+        if (cancelled) return;
+        // Ignore our own echoed write and duplicate timestamps
+        if (estado.clientId && estado.clientId === clientIdRef.current) return;
+        if (estado.updatedAt && estado.updatedAt === lastAppliedUpdatedAtRef.current) return;
+        applyRemoteEstado(estado, { isInitial: false });
+      },
+      (status, detail) => {
+        if (cancelled) return;
+        if (status === 'connected') {
+          if (hasConnectedOnceRef.current && isCloudHydratedRef.current) {
+            void hydrateFromCloud(true);
+          }
+          hasConnectedOnceRef.current = true;
+          setCloudError((prev) => (prev && !prev.includes('subdominio') ? null : prev));
+        } else if (status === 'error') {
+          setCloudStatus('error');
+          if (detail) {
+            setCloudError(`Conexión en tiempo real interrumpida (${detail}).`);
+          }
+        }
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [applyRemoteEstado, pushCloudSnapshot]);
+
+  // Wrapped mutators so every repertoire / calendar / settings change upserts to Supabase
+  const handleSaveRepertoire = useCallback(
+    (next: RepertoireHymn[]) => {
+      setRepertoire(next);
+      scheduleCloudSync({ repertoire: next });
+    },
+    [scheduleCloudSync]
+  );
+
+  const handleSaveCalendarDb = useCallback(
+    (next: CalendarDatabase) => {
+      setCalendarDb(next);
+      scheduleCloudSync({ calendarDb: next });
+    },
+    [scheduleCloudSync]
+  );
+
+  const handleUpdateSettings = useCallback(
+    (patch: Partial<AppSettings>) => {
+      setSettings((prev) => {
+        const next = { ...prev, ...patch };
+        scheduleCloudSync({ settings: next });
+        return next;
+      });
+    },
+    [scheduleCloudSync]
+  );
+
+  // Explicitly save active working copy into savedPrograms, localStorage, and Supabase id: 1
   const commitSaveProgram = useCallback(
     (progToSave: LiturgicalProgram, showConfirmation = true) => {
       const nowIso = new Date().toISOString();
       const updated: LiturgicalProgram = { ...progToSave, updatedAt: nowIso };
-      setSavedPrograms((prevList) => {
-        const exists = prevList.some((p) => p.id === updated.id);
-        const nextList = exists
-          ? prevList.map((p) => (p.id === updated.id ? updated : p))
-          : [updated, ...prevList];
-        try {
-          localStorage.setItem(STORAGE_KEYS.programs, JSON.stringify(nextList));
-          localStorage.removeItem(STORAGE_KEYS.draft);
-        } catch {
-          // ignore
-        }
-        return nextList;
-      });
+      const prevList = latestRef.current.savedPrograms;
+      const exists = prevList.some((p) => p.id === updated.id);
+      const nextList = exists
+        ? prevList.map((p) => (p.id === updated.id ? updated : p))
+        : [updated, ...prevList];
+
+      setSavedPrograms(nextList);
+      try {
+        localStorage.setItem(STORAGE_KEYS.programs, JSON.stringify(nextList));
+        localStorage.removeItem(STORAGE_KEYS.draft);
+      } catch {
+        // ignore
+      }
+
       setActiveProgram(updated);
       setActiveId(updated.id);
       setIsDirty(false);
       setRecoveredDraft(false);
+      setPendingRemoteEstado(null);
       setLastSavedAt(nowIso);
-      if (showConfirmation) {
-        showToast('Progreso guardado en este navegador.');
+
+      if (!supabaseConfigError) {
+        void pushCloudSnapshot({ savedPrograms: nextList, updatedAt: nowIso }, !showConfirmation).then(
+          (ok) => {
+            if (ok && showConfirmation) {
+              showToast('Progreso guardado en la nube.');
+            }
+          }
+        );
+      } else if (showConfirmation) {
+        showToast('Progreso guardado localmente (falta configurar la URL de Supabase).');
       }
     },
-    [showToast]
+    [pushCloudSnapshot, showToast]
   );
 
   const handleSaveProgress = useCallback(() => {
@@ -359,7 +639,8 @@ export default function App() {
   const handleGenerateMonth = (month0: number, year: number) => {
     requestSwitch(`generar ${MONTHS_EN[month0]} ${year}`, () => {
       const created = generateProgramFromCalendar(month0, year, calendarDb, settings);
-      setSavedPrograms((prev) => [created, ...prev]);
+      const nextList = [created, ...latestRef.current.savedPrograms];
+      setSavedPrograms(nextList);
       setActiveId(created.id);
       setActiveProgram(created);
       setPast([]);
@@ -369,6 +650,7 @@ export default function App() {
       setLastSavedAt(created.updatedAt);
       setFocusedDay(1);
       setActiveTab('editor');
+      void pushCloudSnapshot({ savedPrograms: nextList, updatedAt: created.updatedAt }, true);
       showToast(`Programa generado: ${MONTHS_EN[month0]} ${year}`);
     });
   };
@@ -405,7 +687,8 @@ export default function App() {
       name: `${source.name} (copia)`,
       updatedAt: new Date().toISOString(),
     };
-    setSavedPrograms((prev) => [copy, ...prev]);
+    const nextList = [copy, ...latestRef.current.savedPrograms];
+    setSavedPrograms(nextList);
     setActiveId(copy.id);
     setActiveProgram(copy);
     setPast([]);
@@ -413,30 +696,34 @@ export default function App() {
     setIsDirty(false);
     setRecoveredDraft(false);
     setLastSavedAt(copy.updatedAt);
+    void pushCloudSnapshot({ savedPrograms: nextList, updatedAt: copy.updatedAt }, true);
     showToast('Programa duplicado.');
   };
 
   const handleDeleteProgram = (id: string) => {
-    setSavedPrograms((prev) => {
-      const next = prev.filter((p) => p.id !== id);
-      if (id === activeId && next.length > 0) {
-        setActiveId(next[0].id);
-        setActiveProgram(next[0]);
-        setIsDirty(false);
-        setRecoveredDraft(false);
-        setLastSavedAt(next[0].updatedAt);
-      }
-      return next;
-    });
+    const nextList = latestRef.current.savedPrograms.filter((p) => p.id !== id);
+    setSavedPrograms(nextList);
+    if (id === activeId && nextList.length > 0) {
+      setActiveId(nextList[0].id);
+      setActiveProgram(nextList[0]);
+      setIsDirty(false);
+      setRecoveredDraft(false);
+      setLastSavedAt(nextList[0].updatedAt);
+    }
+    void pushCloudSnapshot({ savedPrograms: nextList }, true);
     showToast('Programa eliminado.');
   };
 
   const handleLoadSampleNovember = () => {
     requestSwitch('cargar el modelo real November 2026', () => {
-      const existing = savedPrograms.find((p) => p.id === NOVEMBER_2026_SAMPLE.id);
+      const existing = latestRef.current.savedPrograms.find((p) => p.id === NOVEMBER_2026_SAMPLE.id);
       const target = existing || NOVEMBER_2026_SAMPLE;
+      const nextList = existing
+        ? latestRef.current.savedPrograms
+        : [NOVEMBER_2026_SAMPLE, ...latestRef.current.savedPrograms];
       if (!existing) {
-        setSavedPrograms((prev) => [NOVEMBER_2026_SAMPLE, ...prev]);
+        setSavedPrograms(nextList);
+        void pushCloudSnapshot({ savedPrograms: nextList }, true);
       }
       setActiveId(target.id);
       setActiveProgram(target);
@@ -453,7 +740,8 @@ export default function App() {
 
   const handleImportDocxProgram = (imported: LiturgicalProgram) => {
     requestSwitch(`importar "${imported.name}"`, () => {
-      setSavedPrograms((prev) => [imported, ...prev]);
+      const nextList = [imported, ...latestRef.current.savedPrograms];
+      setSavedPrograms(nextList);
       setActiveId(imported.id);
       setActiveProgram(imported);
       setPast([]);
@@ -463,6 +751,7 @@ export default function App() {
       setLastSavedAt(imported.updatedAt);
       setFocusedDay(imported.days[0]?.day ?? null);
       setActiveTab('editor');
+      void pushCloudSnapshot({ savedPrograms: nextList, updatedAt: imported.updatedAt }, true);
       showToast(`Importado "${imported.name}".`);
     });
   };
@@ -472,34 +761,51 @@ export default function App() {
     calendarDb?: CalendarDatabase;
     repertoire?: RepertoireHymn[];
   }) => {
+    const nextPrograms =
+      data.programs && data.programs.length > 0
+        ? data.programs
+        : latestRef.current.savedPrograms;
+    const nextCalendar = data.calendarDb ?? latestRef.current.calendarDb;
+    const nextRepertoire = data.repertoire ?? latestRef.current.repertoire;
+
     if (data.programs && data.programs.length > 0) {
-      setSavedPrograms(data.programs);
-      setActiveId(data.programs[0].id);
-      setActiveProgram(data.programs[0]);
+      setSavedPrograms(nextPrograms);
+      setActiveId(nextPrograms[0].id);
+      setActiveProgram(nextPrograms[0]);
       setIsDirty(false);
       setRecoveredDraft(false);
-      setLastSavedAt(data.programs[0].updatedAt);
+      setLastSavedAt(nextPrograms[0].updatedAt);
     }
-    if (data.calendarDb) setCalendarDb(data.calendarDb);
-    if (data.repertoire) setRepertoire(data.repertoire);
+    if (data.calendarDb) setCalendarDb(nextCalendar);
+    if (data.repertoire) setRepertoire(nextRepertoire);
+
+    void pushCloudSnapshot(
+      {
+        savedPrograms: nextPrograms,
+        calendarDb: nextCalendar,
+        repertoire: nextRepertoire,
+      },
+      true
+    );
     showToast('Respaldo restaurado.');
   };
 
   const handleAddToRepertoire = (code: string, title: string) => {
     const normCode = code.toUpperCase().replace(/\s+/g, ' ');
     const book = normCode.charAt(0);
-    setRepertoire((prev) => {
-      if (prev.some((h) => h.code === normCode)) return prev;
-      return [
-        ...prev,
-        {
-          id: makeId('hymn'),
-          code: normCode,
-          title,
-          book: book === 'E' || book === 'G' || book === 'A' ? book : 'E',
-        },
-      ];
-    });
+    const prev = latestRef.current.repertoire;
+    if (prev.some((h) => h.code === normCode)) return;
+    const next: RepertoireHymn[] = [
+      ...prev,
+      {
+        id: makeId('hymn'),
+        code: normCode,
+        title,
+        book: book === 'E' || book === 'G' || book === 'A' ? book : 'E',
+      },
+    ];
+    setRepertoire(next);
+    scheduleCloudSync({ repertoire: next });
     showToast(`${normCode} guardado en el repertorio.`);
   };
 
@@ -610,6 +916,74 @@ export default function App() {
 
       {/* Main Content */}
       <main className="no-print flex-1">
+        {supabaseConfigError === 'missing_project_ref' && !configNoticeDismissed && (
+          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 pt-4">
+            <div className="bg-[#FDF3E7] border border-[#E8C59B] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-[#7C470C]">
+              <div className="flex items-center gap-2 min-w-0">
+                <CloudOff className="w-4 h-4 shrink-0 text-[#9A5B13]" />
+                <span>
+                  La conexión a Supabase está lista, pero la URL <code className="font-mono">https://supabase.co</code> no incluye el identificador de tu proyecto. Reemplázala por tu URL de proyecto (<code className="font-mono">https://&lt;tu-proyecto&gt;.supabase.co</code>) para activar la sincronización en tiempo real.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfigNoticeDismissed(true)}
+                className="h-7 px-2.5 rounded border border-[#D1B28A] bg-white text-[#7C470C] hover:bg-[#FAF5EE] cursor-pointer shrink-0"
+              >
+                Ocultar
+              </button>
+            </div>
+          </div>
+        )}
+
+        {cloudStatus === 'error' && cloudError && supabaseConfigError === null && (
+          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 pt-4">
+            <div className="bg-[#FDF2F3] border border-[#E5BEC2] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-[#7A1F2B]">
+              <div className="flex items-center gap-2 min-w-0">
+                <CloudOff className="w-4 h-4 shrink-0" />
+                <span className="truncate">Error de sincronización con Supabase: {cloudError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void pushCloudSnapshot(undefined, false)}
+                className="h-7 px-2.5 rounded border border-[#D4A1A8] bg-white text-[#7A1F2B] hover:bg-[#FAF0F1] cursor-pointer flex items-center gap-1 shrink-0"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Reintentar
+              </button>
+            </div>
+          </div>
+        )}
+
+        {pendingRemoteEstado && (
+          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 pt-4">
+            <div className="bg-[#EEF4F8] border border-[#BDD2E2] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-[#1D3E57]">
+              <div className="flex items-center gap-2">
+                <Cloud className="w-4 h-4 shrink-0 text-[#2B5D84]" />
+                <span>
+                  Otro usuario guardó cambios nuevos en la nube mientras editabas.
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setPendingRemoteEstado(null)}
+                  className="h-7 px-2.5 rounded border border-[#BDD2E2] bg-white text-[#1D3E57] hover:bg-[#F4F8FB] cursor-pointer"
+                >
+                  Mantener mi borrador
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyRemoteEstado(pendingRemoteEstado, { isInitial: false, forceActive: true })}
+                  className="h-7 px-3 rounded bg-[#2B5D84] text-white font-medium hover:bg-[#224A6A] cursor-pointer"
+                >
+                  Cargar versión reciente
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {recoveredDraft && (
           <div className="max-w-[1440px] mx-auto px-4 sm:px-6 pt-4">
             <div className="bg-[#FDF3E7] border border-[#E8C59B] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-[#7C470C]">
@@ -650,6 +1024,7 @@ export default function App() {
             savedCount={savedPrograms.length}
             isDirty={isDirty}
             lastSavedAt={lastSavedAt}
+            cloudStatus={cloudStatus}
             onSaveProgress={handleSaveProgress}
             onDownloadProgressFile={handleDownloadProgressFile}
             onChangeProgram={handleChangeProgram}
@@ -661,7 +1036,7 @@ export default function App() {
             onOpenImposition={() => setActiveTab('imposition')}
             onOpenPreviewFormat={() => setPreviewModal({ open: true, mode: 'format' })}
             onOpenPreviewPrint={() => setPreviewModal({ open: true, mode: 'print' })}
-            onUpdateSettings={(patch) => setSettings((s) => ({ ...s, ...patch }))}
+            onUpdateSettings={handleUpdateSettings}
             onAddToRepertoire={handleAddToRepertoire}
             focusedDay={focusedDay}
             onFocusDay={setFocusedDay}
@@ -674,7 +1049,7 @@ export default function App() {
             placeholder={settings.blankMissalPlaceholder}
             orientation={settings.printOrientation}
             onChangeOrientation={(printOrientation) =>
-              setSettings((s) => ({ ...s, printOrientation }))
+              handleUpdateSettings({ printOrientation })
             }
             onEditDay={handleEditDayFromPreview}
           />
@@ -686,7 +1061,7 @@ export default function App() {
             placeholder={settings.blankMissalPlaceholder}
             orientation={settings.printOrientation}
             onChangeOrientation={(printOrientation) =>
-              setSettings((s) => ({ ...s, printOrientation }))
+              handleUpdateSettings({ printOrientation })
             }
           />
         )}
@@ -695,14 +1070,14 @@ export default function App() {
           <RepertoireView
             repertoire={repertoire}
             program={program}
-            onSaveRepertoire={setRepertoire}
+            onSaveRepertoire={handleSaveRepertoire}
           />
         )}
 
         {activeTab === 'calendar' && (
           <CalendarView
             calendarDb={calendarDb}
-            onSaveCalendarDb={setCalendarDb}
+            onSaveCalendarDb={handleSaveCalendarDb}
             onGenerateFromMonthKey={handleGenerateFromMonthKey}
           />
         )}
@@ -737,7 +1112,7 @@ export default function App() {
         placeholder={settings.blankMissalPlaceholder}
         orientation={settings.printOrientation}
         onChangeOrientation={(printOrientation) =>
-          setSettings((s) => ({ ...s, printOrientation }))
+          handleUpdateSettings({ printOrientation })
         }
         onClose={() => setExportOpen(false)}
       />
@@ -749,7 +1124,7 @@ export default function App() {
         placeholder={settings.blankMissalPlaceholder}
         orientation={settings.printOrientation}
         onChangeOrientation={(printOrientation) =>
-          setSettings((s) => ({ ...s, printOrientation }))
+          handleUpdateSettings({ printOrientation })
         }
         onClose={() => setPreviewModal((s) => ({ ...s, open: false }))}
         onEditDay={handleEditDayFromPreview}

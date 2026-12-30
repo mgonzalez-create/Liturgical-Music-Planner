@@ -102,7 +102,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
         <div className="px-5 py-4 border-b border-[#EAE5DB] flex items-center justify-between">
           <div>
             <h2 className="text-base font-semibold text-[#1E1C1A]">Mis programas</h2>
-            <p className="text-xs text-[#655F57]">Usa “Guardar” (Ctrl+S) para mantener cambios en este navegador</p>
+            <p className="text-xs text-[#655F57]">Sincronizados en la nube (Supabase) con “Guardar”</p>
           </div>
           <button
             type="button"

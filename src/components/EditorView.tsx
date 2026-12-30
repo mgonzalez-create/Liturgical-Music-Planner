@@ -56,6 +56,7 @@ interface EditorViewProps {
   savedCount: number;
   isDirty: boolean;
   lastSavedAt: string;
+  cloudStatus: 'loading' | 'saving' | 'synced' | 'error' | 'unconfigured';
   onSaveProgress: () => void;
   onDownloadProgressFile: () => void;
   onChangeProgram: (updater: (prev: LiturgicalProgram) => LiturgicalProgram) => void;
@@ -83,6 +84,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
   savedCount,
   isDirty,
   lastSavedAt,
+  cloudStatus,
   onSaveProgress,
   onDownloadProgressFile,
   onChangeProgram,
@@ -1313,12 +1315,26 @@ export const EditorView: React.FC<EditorViewProps> = ({
             <h2 className="font-semibold text-[#1E1C1A]">Progreso del documento</h2>
             <span
               className={`text-[11px] font-medium tabular-nums ${
-                isDirty ? 'text-[#9A5B13]' : 'text-[#2D5A3D]'
+                isDirty
+                  ? 'text-[#9A5B13]'
+                  : cloudStatus === 'error'
+                  ? 'text-[#7A1F2B]'
+                  : cloudStatus === 'saving' || cloudStatus === 'loading'
+                  ? 'text-[#2B5D84]'
+                  : 'text-[#2D5A3D]'
               }`}
             >
               {isDirty
                 ? 'Sin guardar'
-                : `Guardado ${new Date(lastSavedAt).toLocaleTimeString('es-ES', {
+                : cloudStatus === 'loading'
+                ? 'Cargando nube...'
+                : cloudStatus === 'saving'
+                ? 'Guardando...'
+                : cloudStatus === 'error'
+                ? 'Error de nube'
+                : cloudStatus === 'unconfigured'
+                ? 'Solo local'
+                : `Nube ${new Date(lastSavedAt).toLocaleTimeString('es-ES', {
                     hour: '2-digit',
                     minute: '2-digit',
                   })}`}
